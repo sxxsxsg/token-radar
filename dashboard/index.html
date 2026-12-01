@@ -4,13 +4,64 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark">
-  <title>Token Radar | Pre-token protocol board</title>
+  <title>Token Radar | Pre-token research dashboard</title>
   <link rel="stylesheet" href="app.css">
+  <script defer src="../data.js"></script>
+  <script defer src="app.js"></script>
 </head>
 <body>
-  <a class="skip-link" href="#board">Skip to results</a>
-  <main id="board" tabindex="-1" aria-live="polite" aria-busy="true"></main>
-  <script src="../data.js"></script>
-  <script src="app.js"></script>
+  <a class="skip-link" href="#content">Skip to content</a>
+  <div class="shell">
+    <header class="masthead">
+      <div class="brand">
+        <span class="signal" aria-hidden="true"></span>
+        <div>
+          <h1>Token Radar</h1>
+          <p>Pre-token protocol research</p>
+        </div>
+      </div>
+      <div id="snapshot" class="snapshot"></div>
+    </header>
+    <nav class="tabs" aria-label="Dashboard sections">
+      <a href="#tab=board" data-tab="board">Board</a>
+      <a href="#tab=method" data-tab="method">Method</a>
+      <a href="#tab=live" data-tab="live">Live</a>
+      <a href="#tab=ledger" data-tab="ledger">Ledger</a>
+    </nav>
+    <main id="content" tabindex="-1">
+      <section id="kpis" class="kpis" aria-label="Snapshot metrics" hidden></section>
+      <section id="board-panel" aria-labelledby="board-title" hidden>
+        <div class="section-heading">
+          <h2 id="board-title">Protocol board</h2>
+          <p id="board-summary" class="board-summary" role="status"></p>
+        </div>
+        <form id="board-controls" class="controls"></form>
+        <div class="band-legend" id="band-legend">
+          <span class="band-key" aria-hidden="true"><i></i><b></b></span>
+          <span>P10–P90 outer band · P25–P75 inner band · dot = implied value · shared log scale</span>
+        </div>
+        <div class="table-frame board-frame" role="region" aria-label="Protocol results" tabindex="0">
+          <table class="board-table" aria-describedby="band-legend">
+            <thead><tr>
+              <th scope="col" class="num">Rank</th>
+              <th scope="col">Protocol</th>
+              <th scope="col" class="num">TVL</th>
+              <th scope="col" class="num">7d</th>
+              <th scope="col" class="num">Post-token</th>
+              <th scope="col" class="num">Odds</th>
+              <th scope="col" class="num">Implied</th>
+              <th scope="col">Value band</th>
+              <th scope="col" class="num">Net / $ per h</th>
+              <th scope="col">Verdict</th>
+            </tr></thead>
+            <tbody id="board-body"></tbody>
+          </table>
+        </div>
+      </section>
+      <section id="report" aria-labelledby="report-title" hidden></section>
+      <p id="data-error" role="status" hidden>Radar-6 snapshot unavailable. Keep the dashboard beside its data.js file.</p>
+      <noscript><p>Enable JavaScript to read the local snapshot.</p></noscript>
+    </main>
+  </div>
 </body>
 </html>
