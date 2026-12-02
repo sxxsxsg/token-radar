@@ -19,7 +19,7 @@
   function auditPanel() {
     const buckets = [
       ['候选', audit.candidates, 'candidate'],
-      ['无记录、筛除', audit.excluded_without_record, 'excluded'],
+      ['无记录、筛除', Math.max(0, audit.excluded_without_record), 'excluded'],
       ['有记录、正市值', audit.token_records_positive_cap, 'live'],
       ['有记录、无正市值', audit.token_records_nonpositive_or_missing_cap, 'missing'],
     ];
@@ -79,7 +79,8 @@
       text('p', `凡 gecko_id 或 symbol 非空即有 token 记录。无记录协议须通过公开筛选（排除桥、流动性质押、再质押、再质押 BTC、CEX 及名称中的包装、质押、版本后缀和指定交易所前缀），或在 Watchlist 内。Watchlist ${audit.watchlist_covered}/${data.watchlist_size} 全部无记录且入榜；Early 指 TVL < ${floor}，可与其他分组重叠。`, 'muted'),
       panel('费用、工时与 verdict 门槛', [
         text('p', `默认本金 ${usd(defaults.principal_usd)}，drop 份额 ${percent(defaults.drop_share)}，周期 ${defaults.weeks} 周，年化机会成本率 ${percent(defaults.annual_opportunity_rate)}。${feeNote()}`),
-        text('p', '情景 drop = S × drop 份额 × 本金 / (TVL + 本金)。扣费净额 = drop − 费用；机会成本 = 本金 × 年化率 × 周数 / 52。总主动工时按一次性分钟数＋每周分钟数 × 周数计算，不含被动持有。'),
+        text('p', '情景 drop = S × drop 份额 × 本金 / (TVL + 本金)。扣费净额 = drop − 费用；机会成本 = 本金 × 年化率 × 周数 / 52。总主动工时 =（一次性分钟数＋每周分钟数 × 周数）× 主动工时倍率，不含被动持有。'),
+        text('p', 'S 较高的行往往 TVL 较大，情景 drop 被分母 (TVL + 本金) 稀释，因此头部多为 skip，farm 集中在中小 TVL 行。默认情景下，按 S 排序的前 5 名全为 skip，首个 farm 是第 71 名 origami-finance，Watchlist 40 行中无一为 farm。'),
         text('p', `Farm：扣费净额 > 机会成本，且扣机会成本后每主动小时净额 > ${usd(defaults.farm_min_net_per_hour_usd)}；Marginal：扣费净额 > 0 但未达 Farm；Skip：扣费净额 ≤ 0。只模拟已具备资格并按资金比例分配的情景，不是收益预测或操作建议。`),
       ]),
     ];
@@ -104,7 +105,7 @@
     const opportunity = amount * (annual / 100) * (weeks / 52);
     const net = netFees - opportunity;
     const minutes = (original.one_time_minutes + weeks * original.weekly_minutes) * (effort / 100);
-    const hourly = net / (minutes / 60);
+    const hourly = minutes <= 0 ? 0 : net / (minutes / 60);
     const verdict = net > 0 && hourly > defaults.farm_min_net_per_hour_usd ? 'farm' : netFees > 0 ? 'thin' : 'skip';
     return {
       one_time_fee_usd: setup, round_trip_fee_usd: trip, total_cost_usd: totalFees,
@@ -236,7 +237,9 @@
     return node('section', { class: 'scenario', 'aria-label': '挖矿情景参数' }, [
       node('div', { class: 'scenario-main' }, fields.slice(0, 3)),
       node('details', {}, [text('summary', '费用待核对｜年化率与工时假设'), text('p', feeNote()),
-        node('div', { class: 'scenario-advanced' }, fields.slice(3))]),
+        node('div', { class: 'scenario-advanced' }, fields.slice(3)),
+        text('p', '主动工时倍率仅影响浏览器展示，不影响 board.json 中的正式判定。'),
+      ]),
       issue,
     ]);
   }
@@ -357,7 +360,7 @@
       } }),
       ...['csv', 'json'].map(format => node('button', { type: 'button', id: `export-${format}`, text: `导出 ${format.toUpperCase()}`, onclick: () => download(format, results, farm) })),
     ])]);
-    return [farm ? heading('挖矿情景排序', '按扣机会成本后每主动小时净额降序。仅重算浏览器展示；正式 Rank 始终按 S。') : overview(),
+    return [farm ? heading('挖矿情景排序', '按扣机会成本后每主动小时净额降序。仅重算浏览器展示；正式 Rank 始终按 S。Verdict 按当前情景重算，默认情景下与快照判定一致（125 farm / 68 thin / 5 skip）；改动参数后不再等同正式判定。') : overview(),
       farm ? scenarioControls(refresh) : null, filterControls(farm, refresh), bar, resultTable,
     ];
   }

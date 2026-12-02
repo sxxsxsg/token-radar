@@ -68,7 +68,7 @@ const dashboardData = {
   audit,
   diagnostics,
   model,
-  source: source.replace(/https?:\/\//gi, ''),
+  source: /^https?:\/\//i.test(source) ? 'offline' : source,
   live_summary: {
     count: live.length,
     total_market_cap_usd: live.reduce((total, peer) => total + peer.mcap_usd, 0),
@@ -79,7 +79,7 @@ const dashboardData = {
   ...snapshotData,
   live,
 };
-writeFileSync(join(out, 'data.js'), dataScript(dashboardData));
+writeFileSync(join(out, 'data.js'), dataScript(dashboardData).replace(/(https?:)\/\//gi, '$1\\u002f\\u002f'));
 
 /** Copy one directory's regular files into `to`, skipping names that start with a dot. */
 function copyFiles(from: string, to: string): string[] {

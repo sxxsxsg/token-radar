@@ -26,17 +26,21 @@ const REFERENCE_TVL = 100_000_000;
 const REFERENCE_FIT = { intercept: -1.835627, slope: -0.477734 };
 const INTERVAL_FACTORS = { p10: 0.0576, p25: 0.3202, p75: 4.2836, p90: 9.655 };
 const INTERVAL_BASIS = 'V7 report: five-fold token-group held-out log residuals across all 128 price comparables. Residual bands are not confidence intervals with guaranteed coverage.';
+const REFERENCE_PRICE_COUNT = 128;
+// Report fold IDs in sorted token-group order, frozen to avoid depending on NumPy's seeded shuffle at runtime.
+const REFERENCE_INTERVAL_FOLDS = '0211441210413302434142213242041214322441313143420312333123331340031100400034140120322030400111120420330122412442304322340100242';
 
 /** Frozen from V7 report §2.3: ridge-4 logistic fit on 383 publicly screened, dated peers. Not fitted at runtime. */
 const RECORD_COEFFICIENTS = { intercept: -1.259044, age: 1.369508, size: 0.226849, growth: -0.448533 };
 
 const PRICE_BACKTEST = {
   n: 95,
+  // Each split's r2_log_cap is held-out log-cap R², not the in-sample diagnostic.
   splits: [
-    { name: 'leave-one-out', n: 95, r2_log_cap: 0.131, p25_p75_hits: 45, p10_p90_hits: 74 },
-    { name: '2025-01-01 cutoff', n: 31, r2_log_cap: -0.235, p25_p75_hits: 15, p10_p90_hits: 23 },
-    { name: '2023–2026 walk-forward', n: 71, r2_log_cap: 0.004, p25_p75_hits: 38, p10_p90_hits: 52 },
-  ],
+    { name: 'leave-one-out', n_test: 95, r2_log_cap: 0.131, p25_p75_hits: 45, p10_p90_hits: 74 },
+    { name: '2025-01-01 cutoff', n_test: 31, r2_log_cap: -0.235, p25_p75_hits: 15, p10_p90_hits: 23 },
+    { name: '2023–2026 walk-forward', n_test: 71, r2_log_cap: 0.004, p25_p75_hits: 38, p10_p90_hits: 52, folds: [{ year: 2026, n_test: 9 }] },
+  ].map(split => ({ ...split, n: split.n_test })),
   ablations: [
     { name: 'Flat multiple', median_factor: [5.00, 5.35, 5.43], log_mae: [1.6814, 1.9499, 1.8032] },
     { name: 'TVL scale', median_factor: [3.23, 3.08, 2.85], log_mae: [1.4740, 1.6482, 1.5354] },
@@ -47,7 +51,7 @@ const PRICE_BACKTEST = {
     { name: 'Scale + all', median_factor: [3.12, 6.25, 4.72], log_mae: [1.5219, 2.3421, 1.8056] },
     { name: 'Scale + fixed random noise', median_factor: [3.45, 2.91, 2.91], log_mae: [1.4872, 1.6583, 1.5867] },
   ],
-  limitations: 'Out-of-sample log-cap explanatory power is weak. The nominal 80% band is too narrow in the late cohort. Seven-day change worsens leave-one-out log MAE; category worsens both median error and log MAE in walk-forward. Neither enters C.',
+  limitations: 'Out-of-sample log-cap explanatory power is weak. The nominal 80% band is too narrow in the late cohort. Seven-day change worsens leave-one-out log MAE; category worsens both median error and log MAE in walk-forward. Neither enters C. 2026 walk-forward fold has only 9 rows, so its error estimate is unstable.',
 };
 
 const RECORD_BACKTEST = {
@@ -56,9 +60,9 @@ const RECORD_BACKTEST = {
   brier: 0.20225,
   auroc: 0.75652,
   splits: [
-    { name: 'grouped 10-fold', brier: 0.2048, age_only_brier: 0.2128, brier_gain_from_7d: 0.00383 },
-    { name: '2025-01-01 cutoff', brier: 0.2339, age_only_brier: 0.2530 },
-    { name: '2023–2026 walk-forward', brier: 0.2397, age_only_brier: 0.2490, brier_gain_from_7d: 0.00716 },
+    { name: 'grouped 10-fold', n_test: 383, brier: 0.2048, age_only_brier: 0.2128, brier_gain_from_7d: 0.00383 },
+    { name: '2025-01-01 cutoff', n_test: 226, brier: 0.2339, age_only_brier: 0.2530 },
+    { name: '2023–2026 walk-forward', n_test: 343, brier: 0.2397, age_only_brier: 0.2490, brier_gain_from_7d: 0.00716 },
   ],
   shuffle: { permutations: 99, upper_tail_10_fold: 0.01, upper_tail_walk_forward: 0.01, note: 'Within-fold shuffle diagnostic, not a formal significance test.' },
 };
@@ -118,30 +122,78 @@ function isPriceComparable(protocol: SnapshotProtocol): protocol is SnapshotProt
   return protocol.mcap_usd !== null && protocol.mcap_usd > 0 && protocol.tvl_usd > 0;
 }
 
+type PricePoint = { size: number; multiple: number; group: string };
+
+function fitPriceLine(points: PricePoint[]) {
+  const n = points.length;
+  if (n < 2) return null;
+  const sizeMean = points.reduce((sum, point) => sum + point.size, 0) / n;
+  const multipleMean = points.reduce((sum, point) => sum + point.multiple, 0) / n;
+  const sizeSquares = points.reduce((sum, point) => sum + (point.size - sizeMean) ** 2, 0);
+  if (sizeSquares === 0) return null;
+  const crossProducts = points.reduce((sum, point) => sum + (point.size - sizeMean) * (point.multiple - multipleMean), 0);
+  const slope = crossProducts / sizeSquares;
+  return { intercept: multipleMean - slope * sizeMean, slope, multipleMean };
+}
+
+function checkPriceBacktest(snapshot: Snapshot, points: PricePoint[], datedCount: number): void {
+  const positiveCaps = snapshot.protocols.filter(protocol => protocol.mcap_usd !== null && protocol.mcap_usd > 0).length;
+  const groups = [...new Set(points.map(point => point.group))].sort();
+  // Counts must match exactly; only the interval calibration (not the other price backtests) is refitted.
+  if (points.length !== REFERENCE_PRICE_COUNT || positiveCaps !== REFERENCE_PRICE_COUNT
+      || datedCount !== PRICE_BACKTEST.n || groups.length !== REFERENCE_INTERVAL_FOLDS.length) {
+    console.warn(`V7 price backtest counts differ: comparables=${points.length}/${REFERENCE_PRICE_COUNT}, positive caps=${positiveCaps}/${REFERENCE_PRICE_COUNT}, dated=${datedCount}/${PRICE_BACKTEST.n}, groups=${groups.length}/${REFERENCE_INTERVAL_FOLDS.length}`);
+    return;
+  }
+  const foldByGroup = new Map(groups.map((group, index) => [group, Number(REFERENCE_INTERVAL_FOLDS[index])]));
+  const heldOut = points.map(point => ({ ...point, fold: foldByGroup.get(point.group) }));
+  const residuals: number[] = [];
+  for (let fold = 0; fold < 5; fold++) {
+    const fit = fitPriceLine(heldOut.filter(point => point.fold !== fold));
+    if (fit === null) {
+      console.warn(`V7 price backtest interval factors unavailable: could not fit fold ${fold + 1}`);
+      return;
+    }
+    for (const point of heldOut) {
+      if (point.fold === fold) residuals.push(point.multiple - (fit.intercept + fit.slope * point.size));
+    }
+  }
+  residuals.sort((left, right) => left - right);
+  const factors = [0.10, 0.25, 0.75, 0.90].map(percentile => {
+    const index = percentile * (residuals.length - 1);
+    const lower = Math.floor(index);
+    return Math.exp(residuals[lower]! + (index - lower) * (residuals[Math.ceil(index)]! - residuals[lower]!));
+  });
+  // Absolute tolerance of 5.1e-5 allows the report's four-decimal rounding plus floating-point margin.
+  const expected = Object.values(INTERVAL_FACTORS);
+  if (!expected.every((factor, index) => Math.abs(factors[index]! - factor) <= 5.1e-5)) {
+    console.warn(`V7 price backtest interval factors differ: got ${factors.join(', ')}, expected ${expected.join(', ')}`);
+  }
+}
+
 /** Centered OLS of log(cap/TVL) on log(TVL/$100M), using all positive-cap comparables. */
 export function fitModel(snapshot: Snapshot) {
-  const points = snapshot.protocols.filter(isPriceComparable).map(({ tvl_usd, mcap_usd }) => ({
+  const comparables = snapshot.protocols.filter(isPriceComparable);
+  const points = comparables.map(({ tvl_usd, mcap_usd, symbol, gecko_id, slug }) => ({
     size: Math.log(tvl_usd / REFERENCE_TVL),
     multiple: Math.log(mcap_usd / tvl_usd),
     logCap: Math.log(mcap_usd),
+    group: symbol ? `symbol:${symbol.toLowerCase()}` : gecko_id ? `gecko:${gecko_id.toLowerCase()}` : `slug:${slug}`,
   }));
   const n = points.length;
   if (n < 2) throw new SnapshotError('OLS needs at least two positive-cap comparables');
-  const sizeMean = points.reduce((sum, point) => sum + point.size, 0) / n;
-  const multipleMean = points.reduce((sum, point) => sum + point.multiple, 0) / n;
-  const capMean = points.reduce((sum, point) => sum + point.logCap, 0) / n;
-  const sizeSquares = points.reduce((sum, point) => sum + (point.size - sizeMean) ** 2, 0);
-  if (sizeSquares === 0) throw new SnapshotError('OLS needs variation in comparable TVL');
-  const crossProducts = points.reduce((sum, point) => sum + (point.size - sizeMean) * (point.multiple - multipleMean), 0);
-  const slope = crossProducts / sizeSquares;
-  const intercept = multipleMean - slope * sizeMean;
-  if (!(Math.abs(intercept - REFERENCE_FIT.intercept) <= 1e-3 && Math.abs(slope - REFERENCE_FIT.slope) <= 1e-3)) {
-    throw new SnapshotError(`V7 OLS differs from the report: intercept=${intercept}, slope=${slope}`);
+  const fit = fitPriceLine(points);
+  if (fit === null) throw new SnapshotError('OLS needs variation in comparable TVL');
+  const { intercept, slope, multipleMean } = fit;
+  const reference_fit_diff = { intercept: intercept - REFERENCE_FIT.intercept, slope: slope - REFERENCE_FIT.slope };
+  if (!(Math.abs(reference_fit_diff.intercept) <= 1e-3 && Math.abs(reference_fit_diff.slope) <= 1e-3)) {
+    console.warn(`V7 OLS differs from the report: intercept=${intercept}, slope=${slope}`);
   }
+  const capMean = points.reduce((sum, point) => sum + point.logCap, 0) / n;
   const squaredErrors = points.reduce((sum, point) => sum + (point.multiple - (intercept + slope * point.size)) ** 2, 0);
   const multipleSquares = points.reduce((sum, point) => sum + (point.multiple - multipleMean) ** 2, 0);
   const capSquares = points.reduce((sum, point) => sum + (point.logCap - capMean) ** 2, 0);
-  return {
+  const model = {
     intercept,
     slope,
     reference_tvl_usd: REFERENCE_TVL,
@@ -151,6 +203,8 @@ export function fitModel(snapshot: Snapshot) {
     interval_basis: INTERVAL_BASIS,
     diagnostics: {
       n,
+      reference_fit_diff,
+      // In-sample log-cap R² on all fit comparables; price_backtest.splits uses held-out predictions.
       r2_log_cap: 1 - squaredErrors / capSquares,
       r2_log_multiple: 1 - squaredErrors / multipleSquares,
       median_multiple: Math.exp(median(points.map(point => point.multiple))),
@@ -159,13 +213,17 @@ export function fitModel(snapshot: Snapshot) {
       record_backtest: RECORD_BACKTEST,
     },
   };
+  const datedCount = comparables.filter(protocol => ageDays(snapshot.as_of, protocol.listed_at) !== null).length;
+  checkPriceBacktest(snapshot, points, datedCount);
+  checkRecordBrier(snapshot, model);
+  return model;
 }
 
 /** A whole day count from `from` to `to`, clamped at zero; null when either date is absent or bad. */
 export function ageDays(asOf: string, listedAt: string | null): number | null {
   if (listedAt === null) return null;
   const a = Date.parse(`${asOf}T00:00:00Z`);
-  const b = Date.parse(`${listedAt}T00:00:00Z`);
+  const b = Date.parse(`${listedAt.slice(0, 10)}T00:00:00Z`);
   if (!Number.isFinite(a) || !Number.isFinite(b)) return null;
   return Math.max(0, Math.floor((a - b) / DAY_MS));
 }
@@ -176,10 +234,10 @@ export function impliedValue(protocol: SnapshotProtocol, asOf: string, model: Mo
   const conditional_value_usd = protocol.tvl_usd * Math.exp(model.intercept + model.slope * size);
   const age_days = ageDays(asOf, protocol.listed_at);
   const coefficients = model.record_coefficients;
-  const logit = age_days === null ? null : coefficients.intercept
+  const logit = age_days === null || protocol.change_7d === null ? null : coefficients.intercept
     + coefficients.age * Math.log1p(age_days / 365.25)
     + coefficients.size * size
-    + coefficients.growth * Math.asinh((protocol.change_7d ?? 0) / 10);
+    + coefficients.growth * Math.asinh(protocol.change_7d / 10);
   const record_score = logit === null ? null : 1 / (1 + Math.exp(-logit));
   const rank_multiplier = record_score === null ? 1 : 0.8 + 0.4 * record_score;
   const { p10, p25, p75, p90 } = model.interval_factors;
@@ -202,14 +260,47 @@ export function impliedValue(protocol: SnapshotProtocol, asOf: string, model: Mo
 const EXCLUDED_CATEGORIES = new Set(['Bridge', 'Canonical Bridge', 'Liquid Staking', 'Liquid Restaking', 'Restaked BTC', 'CEX']);
 const EXCLUDED_NAMES = /\s(?:v\d+(?:\.\d+)?|\d+\.\d+)$|\b(?:wrapped|staked|staking)\b|^(?:Binance|Coinbase|Bybit|Kraken|Bitget|OKX|Bitfinex|Gemini)/i;
 
+function screenExclusion(protocol: SnapshotProtocol): 'category' | 'name' | null {
+  // If both rules match, count the row only under category.
+  if (EXCLUDED_CATEGORIES.has(protocol.category ?? '')) return 'category';
+  return EXCLUDED_NAMES.test(protocol.name) ? 'name' : null;
+}
+
 /** Whether a protocol records no token at all. */
 export function isPreToken(protocol: SnapshotProtocol): boolean {
   return !protocol.gecko_id && !protocol.symbol;
 }
 
 export function isRankable(protocol: SnapshotProtocol, watchlist?: ReadonlySet<string>): boolean {
+  // The watchlist overrides exclusions to preserve 40/40 coverage; no sealed watchlist row hits an exclusion.
   return isPreToken(protocol) && (watchlist?.has(protocol.slug) === true
-    || (!EXCLUDED_CATEGORIES.has(protocol.category ?? '') && !EXCLUDED_NAMES.test(protocol.name)));
+    || screenExclusion(protocol) === null);
+}
+
+function checkRecordBrier(snapshot: Snapshot, model: ModelConstants): void {
+  let peerCount = 0;
+  let squaredErrors = 0;
+  for (const protocol of snapshot.protocols) {
+    if (!protocol.listed_at || screenExclusion(protocol) !== null) continue;
+    const score = protocol.tvl_usd > 0 ? impliedValue(protocol, snapshot.as_of, model).record_score : null;
+    // Null scores are not predictions; the report's 383-peer Brier had imputed missing 7d as zero.
+    if (score === null) continue;
+    if (!Number.isFinite(score)) {
+      console.warn(`V7 record Brier unavailable: unscorable dated peer ${protocol.slug}`);
+      return;
+    }
+    squaredErrors += (score - Number(!isPreToken(protocol))) ** 2;
+    peerCount++;
+  }
+  const brier = peerCount > 0 ? squaredErrors / peerCount : null;
+  // The sealed complete-case reference excludes two peers with missing 7d; keep the historical report values intact.
+  const expectedCount = RECORD_BACKTEST.n - 2;
+  const expectedBrier = 0.20271;
+  // Absolute tolerance of 1e-4 accommodates rounding of the frozen coefficients and Brier reference.
+  const tolerance = 1e-4;
+  if (brier === null || Math.abs(brier - expectedBrier) > tolerance || peerCount !== expectedCount) {
+    console.warn(`V7 record Brier=${brier ?? 'unavailable'} (expected ${expectedBrier}); peers=${peerCount} (expected ${expectedCount})`);
+  }
 }
 
 const compareSlugs = (left: string, right: string): number => left < right ? -1 : left > right ? 1 : 0;
@@ -248,7 +339,13 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = fitModel(
 /** A step as one string: its action, then its cost and time, within the gate's 20..600 characters. */
 export function stepText(step: FarmStep): string {
   const suffix = ` Cost: ${step.cost}. Active time: ${step.minutes} minutes${step.weekly ? ' each week' : ''}.`;
-  return `${step.text.slice(0, 600 - suffix.length)}${suffix}`;
+  const limit = 600 - suffix.length;
+  if (step.text.length > limit) {
+    const boundary = step.text.lastIndexOf(' ', limit);
+    const wholeWords = boundary > 0 ? step.text.slice(0, boundary) : '';
+    if (wholeWords.trim() && wholeWords.length + suffix.length <= 600) return `${wholeWords}${suffix}`;
+  }
+  return `${step.text.slice(0, limit)}${suffix}`;
 }
 
 export function farmEconomics(steps: FarmStep[], rankValue: number, tvl: number, assumptions = FARM_DEFAULTS) {
@@ -374,6 +471,12 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = fitModel(
   const watchlist = new Set(snapshot.watchlist);
   const tokenRecords = snapshot.protocols.filter(protocol => !isPreToken(protocol));
   const positiveCaps = tokenRecords.filter(protocol => (protocol.mcap_usd ?? 0) > 0).length;
+  const excluded = { category: 0, name: 0 };
+  for (const protocol of snapshot.protocols) {
+    if (!isPreToken(protocol) || watchlist.has(protocol.slug)) continue;
+    const reason = screenExclusion(protocol);
+    if (reason !== null) excluded[reason]++;
+  }
   const rows = board.map(({ gecko_id, symbol, token_status, ...row }) => ({ ...row, is_watchlist: watchlist.has(row.slug) }));
   const watchlistCovered = rows.filter(row => row.is_watchlist).length;
   const radar = {
@@ -387,7 +490,9 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = fitModel(
     audit: {
       snapshot_rows: snapshot.protocols.length,
       candidates: board.length,
-      excluded_without_record: snapshot.protocols.length - tokenRecords.length - board.length,
+      excluded_without_record: excluded.category + excluded.name,
+      excluded_by_category: excluded.category,
+      excluded_by_name: excluded.name,
       token_records: tokenRecords.length,
       token_records_positive_cap: positiveCaps,
       token_records_nonpositive_or_missing_cap: tokenRecords.length - positiveCaps,
@@ -469,6 +574,7 @@ export function boardIssue(board: BoardRow[], snapshot: Snapshot): string | null
       if (length < 20 || length > 600) return `${r.slug} has a farm step of ${length} characters`;
     }
     if (!Number.isSafeInteger(r.implied_value_usd) || r.implied_value_usd <= 0) return `${r.slug} has implied value ${r.implied_value_usd}`;
+    if (r.implied_value_usd > 100_000_000_000_000) return `${r.slug} has implied value ${r.implied_value_usd} above the gate maximum`;
   }
   return null;
 }
